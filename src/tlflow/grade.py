@@ -15,7 +15,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 Image.MAX_IMAGE_PIXELS = None
-FONT = r"C:\Windows\Fonts\msyh.ttc"
+# 中文字体：Windows 用雅黑，macOS 用苹方（没装就用黑体/宋体顶一下）
+FONT = (r"C:\Windows\Fonts\msyh.ttc" if sys.platform.startswith("win") else
+        next((p for p in ("/System/Library/Fonts/PingFang.ttc",
+                          "/System/Library/Fonts/STHeiti Medium.ttc",
+                          "/System/Library/Fonts/Supplemental/Songti.ttc")
+              if os.path.isfile(p)), "/System/Library/Fonts/STHeiti Medium.ttc"))
 
 # 四步的顺序与候选值（按你的要求）
 STEPS = [

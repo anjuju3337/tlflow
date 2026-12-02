@@ -33,3 +33,7 @@ Thumbs.db
 
 build_dbg/
 *.spec
+!macos/tlflow.spec
+
+# macOS 打包产物
+macos/tlflow.icns

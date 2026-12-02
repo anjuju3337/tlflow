@@ -1,0 +1,41 @@
+延时出片 · macOS 版
+====================
+
+这是什么
+  把相机 RAW 序列批量渲成延时视频的工具：Photoshop 的 Camera Raw 逐帧出图，
+  再防闪烁、缩放、编码成 mp4。窗口版双击就能用。
+
+安装
+  1. 把左边的「延时出片」拖到右边的 Applications 文件夹。
+  2. 第一次打开：在「应用程序」里右键点图标 →「打开」。
+     （没做 Apple 公证，直接双击会被 Gatekeeper 拦一次，右键打开就过。）
+     如果还是提示「已损坏」或「无法打开」，在终端执行：
+         xattr -dr com.apple.quarantine "/Applications/延时出片.app"
+  3. 首次开始出片时，系统会问「是否允许 延时出片 控制 Adobe Photoshop」——
+     选「好」。这是驱动 PS 渲染必需的一步。
+
+使用前需要装好的东西（本 App 不带）
+  · Adobe Photoshop（要带 Camera Raw，2020 及以上都行；本机认到哪个版本就用哪个）
+  · ffmpeg：brew install ffmpeg
+    没装也可以，把 ffmpeg 放到 PATH 里或设 FFMPEG=/完整路径 同样能用。
+
+用法
+  1. 双击「延时出片」。
+  2. 点「选择…」挑照片文件夹（里面放同一段延时序列的 RAW，混装 CR3/ARW/NEF/DNG 都行）。
+  3. 选每秒帧数和长边像素，点「开始出片」。
+  4. 跑的过程中别关 Photoshop、别让电脑睡眠。进度都在窗口日志里。
+  5. 成片和调色后的 JPG 在照片文件夹里的「延时出片」子目录。
+     中间工作区默认在 ~/Movies/tlflow_work/<素材名>_<hash>，可以随时整个删掉。
+
+说明
+  · 渲染中断（PS 崩了 / 机器睡了）后重开 App 重跑同一目录即可续跑，已渲好的帧自动跳过。
+  · 想用命令行：源码见 github.com/anjuju3337/tlflow，python3 -m tlflow --help。
+  · 更多细节（AppleScript 驱动、工作区、环境变量）：仓库里的 docs/macos.md。
+
+卸载
+  把 App 拖到废纸篓。工作区和配置在下面两处，不需要就一起删：
+    ~/Movies/tlflow_work
+    ~/Library/Application Support/tlflow
+
+协议
+  MIT。上游项目：github.com/anjuju3337/tlflow

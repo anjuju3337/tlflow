@@ -53,7 +53,10 @@ def explain_no_raw(path, others):
 
 
 def _last_dir_file():
-    base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or "."
+    base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+    if not base:
+        # macOS 上不存在 APPDATA，放到 Application Support 而不是当前目录
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
     d = os.path.join(base, "tlflow")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "last_dir.txt")
@@ -182,6 +185,31 @@ def ask_folder(title="选择照片文件夹"):
     return p or None
 
 
+def _acr_open_argv(raw_path):
+    """打开 RAW（会弹出 Camera Raw）的命令行。"""
+    from .cli import IS_MAC, photoshop_app, _applescript_str
+    if IS_MAC:
+        # macOS：让 Photoshop 自己 open，RAW 会进入 Camera Raw 界面
+        return ["osascript", "-e", 'tell application "%s" to open POSIX file "%s"'
+                % (_applescript_str(photoshop_app()), _applescript_str(raw_path))]
+    ps1 = os.path.join(os.environ.get("TEMP", "."), "tlflow_open_acr.ps1")
+    with open(ps1, "w", encoding="utf-8-sig") as f:
+        f.write(_acr_ps1(raw_path))
+    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1]
+
+
+def _close_front_document():
+    """调完色后把 Photoshop 里那个文档关掉（不保存）。失败就算了。"""
+    from .cli import IS_MAC, photoshop_app, _applescript_str, _osascript
+    if not IS_MAC:
+        return
+    try:
+        _osascript('tell application "%s" to close front document saving no'
+                   % _applescript_str(photoshop_app()), timeout=60)
+    except Exception:
+        pass
+
+
 def _acr_ps1(raw_path, close_doc=True):
     """生成一段 PowerShell：用 Photoshop COM 打开 RAW（会弹出 Camera Raw）。"""
     p = raw_path.replace("'", "''")
@@ -218,11 +246,8 @@ def _wait_for_grading(raw_path, src, timeout=1800):
         threading.Thread(target=fake, daemon=True).start()
         proc = None
     else:
-        ps1 = os.path.join(os.environ.get("TEMP", "."), "tlflow_open_acr.ps1")
-        with open(ps1, "w", encoding="utf-8-sig") as f:
-            f.write(_acr_ps1(raw_path))
-        proc = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                 "-File", ps1],
+        argv = _acr_open_argv(raw_path)
+        proc = subprocess.Popen(argv,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     log("  在 Camera Raw 里调到满意，点「完成」——这里会自动继续，不用按键。")
@@ -238,6 +263,7 @@ def _wait_for_grading(raw_path, src, timeout=1800):
                         proc.wait(timeout=5)
                     except Exception:
                         proc.terminate()
+                _close_front_document()
                 return t
         waited = int(time.time() - t0)
         if waited // 30 > last:
@@ -300,7 +326,20 @@ def cmd_doctor(args):
     except Exception:
         pass
     item("ffmpeg", bool(ff), ff or "未找到",
-         "把 ffmpeg.exe 放到工具目录，或设置环境变量 FFMPEG=完整路径")
+         ("brew install ffmpeg（默认用 /opt/homebrew/bin/ffmpeg）"
+          if __import__("sys").platform == "darwin" else
+          "把 ffmpeg.exe 放到工具目录，或设置环境变量 FFMPEG=完整路径"))
+
+    # exiftool（只影响相机型号识别与"拍摄时的胶片模拟"自动选中）
+    et = None
+    try:
+        from . import profiles as P
+        et = P._exiftool()
+    except Exception:
+        pass
+    item("exiftool", bool(et), et or "未找到（可选）",
+         "brew install exiftool；没有也能跑，只是滤镜列表里不会有相机专属风格，"
+         "也不会自动选中拍摄时用的胶片模拟")
 
     # Photoshop
     ps = None
@@ -310,10 +349,12 @@ def cmd_doctor(args):
     except Exception:
         pass
     item("Photoshop", bool(ps), ("版本 %s" % ps) if ps else "无法连接",
-         "需要安装并能正常启动的 Photoshop（提供 Camera Raw）")
+         "需要安装并能正常启动的 Photoshop（提供 Camera Raw）；"
+         "装了多个版本时可用 TLFLOW_PS_APP=\"Adobe Photoshop 2026\" 指定")
 
     # 写权限（工作区会建在素材盘）
-    probe = os.environ.get("TEMP") or "."
+    import tempfile as _tf
+    probe = os.environ.get("TEMP") or _tf.gettempdir()
     try:
         tmp = os.path.join(probe, "_tlflow_probe")
         with open(tmp, "w") as f:

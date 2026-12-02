@@ -15,6 +15,7 @@ tlflow — 延时摄影自动流程（无需 Lightroom / LRTimelapse）
 """
 from __future__ import print_function
 import os
+import re
 import sys
 import glob
 import json
@@ -35,6 +36,33 @@ Image.MAX_IMAGE_PIXELS = None
 
 # ---------------------------------------------------------------- 环境探测
 
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+
+# macOS 上 Photoshop 的默认目标（可用环境变量 TLFLOW_PS_APP 覆盖）；
+# 实际会优先用 /Applications 里装着的那个版本。
+PS_APP_DEFAULT = "Adobe Photoshop 2020"
+HOMEBREW_FFMPEG = "/opt/homebrew/bin/ffmpeg"
+
+# 工作区里的 RAW 怎么接进来：hardlink（默认，不占空间）/ symlink / copy
+# 注意：macOS 上的 Photoshop 打不开符号链接形式的 RAW（app.open 报 1233），
+# 所以 symlink 只能当手动选项，不能当默认。
+LINK_MODE = (os.environ.get("TLFLOW_LINK_MODE") or "hardlink").strip().lower()
+
+
+def ensure_tool_path():
+    """从访达/程序坞启动时 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，
+    把常见的命令行工具目录补进去，让 shutil.which 也能找到 ffmpeg/exiftool。"""
+    if not IS_MAC:
+        return
+    extra = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+             os.path.join(os.path.expanduser("~"), ".local", "bin")]
+    cur = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    add = [p for p in extra if os.path.isdir(p) and p not in cur]
+    if add:
+        os.environ["PATH"] = os.pathsep.join(add + cur)
+
+
 def find_ffmpeg():
     # 打包后的 exe / 脚本同目录
     here = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False)
@@ -52,19 +80,33 @@ def find_ffmpeg():
     v = os.environ.get("FFMPEG")
     if v:
         cands.append(v)
-    cands += [
-        r"C:\Program Files\LRTimelapse 7\ffmpeg.exe",
-        r"C:\Program Files\LRTimelapse 6\ffmpeg.exe",
-        r"C:\Program Files\LRTimelapse 5\ffmpeg.exe",
-        os.path.join(HERE, "ffmpeg.exe"),
-        os.path.join(HERE, "bin", "ffmpeg.exe"),
-    ]
+    if IS_MAC:
+        cands += [
+            HOMEBREW_FFMPEG,                          # brew install ffmpeg（Apple Silicon）
+            "/usr/local/bin/ffmpeg",                  # brew（Intel / 手工安装）
+            "/opt/local/bin/ffmpeg",                  # MacPorts
+            os.path.join(HERE, "ffmpeg"),
+            os.path.join(HERE, "bin", "ffmpeg"),
+        ]
+    else:
+        cands += [
+            r"C:\Program Files\LRTimelapse 7\ffmpeg.exe",
+            r"C:\Program Files\LRTimelapse 6\ffmpeg.exe",
+            r"C:\Program Files\LRTimelapse 5\ffmpeg.exe",
+            os.path.join(HERE, "ffmpeg.exe"),
+            os.path.join(HERE, "bin", "ffmpeg.exe"),
+        ]
     for c in cands:
         if c and os.path.isfile(c):
             return c
     w = shutil.which("ffmpeg")
     if w:
         return w
+    if IS_MAC:
+        raise SystemExit(
+            "找不到 ffmpeg。\n"
+            "  1) brew install ffmpeg（默认用 %s），或\n"
+            "  2) 设置环境变量 FFMPEG=完整路径" % HOMEBREW_FFMPEG)
     raise SystemExit(
         "找不到 ffmpeg。\n"
         "  1) 把 ffmpeg.exe 放到本工具同目录，或\n"
@@ -72,8 +114,102 @@ def find_ffmpeg():
         "  3) 装 LRTimelapse（自带 ffmpeg）")
 
 
+# Photoshop 探测结果缓存（版本号 + 实际使用的 App 名）
+_PS = {"probed": False, "app": None, "version": None}
+
+
+def _applescript_str(s):
+    """把路径/名字安全地放进 AppleScript 双引号字符串里。"""
+    return str(s).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _osascript(script, timeout=120):
+    return subprocess.run(["osascript", "-e", script],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def photoshop_bundles():
+    """已安装的 Photoshop：[(App 名, .app 路径)]，年份新的在前。不启动 App。"""
+    found = []
+
+    def scan(base):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            return
+        for n in names:
+            p = os.path.join(base, n)
+            if n.startswith("Adobe Photoshop") and n.endswith(".app"):
+                found.append((n[:-4], p))
+            elif os.path.isdir(p):
+                # Adobe 的安装目录：/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app
+                try:
+                    for m in os.listdir(p):
+                        if m.startswith("Adobe Photoshop") and m.endswith(".app"):
+                            found.append((m[:-4], os.path.join(p, m)))
+                except OSError:
+                    pass
+
+    if IS_MAC:
+        for base in ("/Applications", os.path.join(os.path.expanduser("~"), "Applications")):
+            scan(base)
+
+    def key(item):
+        m = re.search(r"(\d{4})\s*$", item[0])
+        return -(int(m.group(1)) if m else 0)
+
+    found.sort(key=key)
+    return found
+
+
+def photoshop_version_on_disk(app_path):
+    """从 Info.plist 读 Photoshop 版本号（不启动 Photoshop）。"""
+    try:
+        import plistlib
+        with open(os.path.join(app_path, "Contents", "Info.plist"), "rb") as fh:
+            return plistlib.load(fh).get("CFBundleShortVersionString")
+    except Exception:
+        return None
+
+
+def _photoshop_apps():
+    """候选 App 名，年份新的排前面（2026 > 2020）。"""
+    out = []
+    env = (os.environ.get("TLFLOW_PS_APP") or "").strip()
+    if env:
+        out.append(env)
+    out += [name for name, _p in photoshop_bundles()]
+    out.append(PS_APP_DEFAULT)
+    out = list(dict.fromkeys(out))
+
+    def key(name):
+        m = re.search(r"(\d{4})\s*$", name)
+        return -(int(m.group(1)) if m else 0)
+
+    return sorted(out, key=key)
+
+
 def find_photoshop():
-    """Photoshop 的 COM ProgID 固定是 Photoshop.Application。"""
+    """返回 Photoshop 版本号；连不上返回 None。
+
+    macOS：调用 Photoshop 的 AppleScript 接口（get version）。
+    Windows：COM ProgID 固定是 Photoshop.Application。
+    """
+    if _PS["probed"]:
+        return _PS["version"]
+    _PS["probed"] = True
+    if IS_MAC:
+        for name in _photoshop_apps():
+            try:
+                r = _osascript('tell application "%s" to get version'
+                               % _applescript_str(name), timeout=120)
+            except Exception:
+                continue
+            ver = (r.stdout or "").strip()
+            if r.returncode == 0 and ver:
+                _PS["app"], _PS["version"] = name, ver
+                return ver
+        return None
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command",
                             "try { $p = New-Object -ComObject Photoshop.Application; "
@@ -83,6 +219,37 @@ def find_photoshop():
         return ver or None
     except Exception:
         return None
+
+
+def photoshop_app():
+    """实际要驱动的 Photoshop App 名（macOS）。"""
+    if not _PS["app"]:
+        find_photoshop()
+    return _PS["app"] or PS_APP_DEFAULT
+
+
+def run_jsx_argv(jsx_path):
+    """返回驱动 Photoshop 执行 .jsx 的命令行（参数列表）。
+
+    两边语义一致：都是同步执行同一个 .jsx，等它跑完才返回；
+    脚本自己往日志文件里写进度，Python 只轮询日志。
+    macOS 用 AppleScript 的 `do javascript file`，Windows 用 COM 的
+    DoJavaScriptFile。
+    """
+    if IS_MAC:
+        # Photoshop 的 AppleScript 默认事件超时是 2 分钟，批渲远超这个时间，
+        # 必须显式放宽，否则 osascript 会提前报 -1712 而 JS 还在继续跑。
+        script = ('with timeout of 86400 seconds\n'
+                  '\ttell application "%s"\n'
+                  '\t\tdo javascript file "%s"\n'
+                  '\tend tell\n'
+                  'end timeout' % (_applescript_str(photoshop_app()),
+                                   _applescript_str(os.path.abspath(jsx_path))))
+        return ["osascript", "-e", script]
+    ps = ("$ErrorActionPreference='Stop'; "
+          "$ps = New-Object -ComObject Photoshop.Application; "
+          "$ps.DoJavaScriptFile('%s')" % os.path.abspath(jsx_path).replace("\\", "/"))
+    return ["powershell", "-NoProfile", "-Command", ps]
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -100,6 +267,28 @@ def _dur(sec):
 def log(msg, **kw):
     print(msg, **kw)
     sys.stdout.flush()
+
+
+def log_lines(path):
+    """读 Photoshop(ExtendScript) 写的进度日志。
+
+    ExtendScript 在中文系统上按 GB18030 写文件，直接当 UTF-8 读会把报错读成乱码。
+    """
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return []
+    text = None
+    for enc in ("utf-8", "gb18030", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", "replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
 # 中性 sidecar：不依赖任何事先存在的 xmp，ACR 会以默认渲染 + 这里给出的参数出图
@@ -128,17 +317,54 @@ RAW_EXTS = {
     "pef", "ptx", "pxn", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
 }
 
-def frames_in(src):
-    """列出目录下所有 RAW 文件（多品牌），按文件名排序。"""
+def raw_files(d):
+    """列出目录下所有 RAW 文件（多品牌、大小写不限），按文件名排序。"""
     fs = []
-    for n in os.listdir(src):
-        p = os.path.join(src, n)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    for n in names:
+        p = os.path.join(d, n)
         if not os.path.isfile(p):
             continue
         ext = n.rsplit(".", 1)[-1].lower() if "." in n else ""
         if ext in RAW_EXTS:
             fs.append(p)
     return sorted(fs)
+
+
+def frames_in(src):
+    """列出目录下所有 RAW 文件（多品牌），按文件名排序。"""
+    return raw_files(src)
+
+
+def link_file(src, dst):
+    """把 src 接到 dst：默认 hardlink（不占空间），可退化为 symlink / copy。
+
+    返回实际使用的方式："symlink" / "hardlink" / "copy"。
+    用 TLFLOW_LINK_MODE=hardlink|symlink|copy 指定。
+    """
+    src = os.path.abspath(src)
+    if os.path.lexists(dst):
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            shutil.rmtree(dst)
+        else:
+            os.remove(dst)
+    if LINK_MODE in ("symlink", "sym"):
+        try:
+            os.symlink(src, dst)
+            return "symlink"
+        except OSError:
+            pass
+    if LINK_MODE != "copy":
+        try:
+            os.link(src, dst)
+            return "hardlink"
+        except OSError:
+            pass
+    shutil.copy2(src, dst)
+    return "copy"
 
 
 def smooth(y, sigma):
@@ -162,7 +388,7 @@ def parse_ev(s):
 
 
 # ---------------------------------------------------------------- prepare
-# 用硬链接把 RAF 链到工作目录（同盘零拷贝），并为每帧生成 sidecar
+# 把 RAW 接进工作目录（默认 hardlink，不占空间），并为每帧生成 sidecar
 
 def cmd_prepare(args):
     src = os.path.abspath(args.src)
@@ -222,12 +448,11 @@ def cmd_prepare(args):
     for i, f in enumerate(fs, start=1):
         stem = os.path.splitext(os.path.basename(f))[0]
         dst = os.path.join(raw, os.path.basename(f))
-        if not os.path.exists(dst):
-            try:
-                os.link(f, dst)        # 同盘硬链接，不占空间
-            except OSError:
-                shutil.copy2(f, dst)   # 跨盘退化为复制
-                linked += 1
+        if os.path.islink(dst) and not os.path.exists(dst):
+            os.remove(dst)                              # 悬空的旧链接
+        if not os.path.lexists(dst):
+            if link_file(f, dst) == "copy":
+                linked += 1                             # 只统计真正占空间的复制
         t = np.clip((i - i0) / float(max(1, i1 - i0)), 0.0, 1.0)
         s = t * t * (3 - 2 * t)        # smoothstep，避免过渡处出现折点
         ev = base_ev + (grade_delta_ev if grade else 0.0) + ev0 + (ev1 - ev0) * s
@@ -270,31 +495,42 @@ def cmd_prepare(args):
     log("素材   %d 帧  (%s)" % (len(fs), src))
     if not look:
         log("调色   （无预设，使用中性参数 + 向导）")
-    log("工作区 %s   (硬链接 %d 个, 复制 %d 个)" % (work, len(fs) - linked, linked))
+    log("工作区 %s   (链接 %d 个, 复制 %d 个)" % (work, len(fs) - linked, linked))
     log("曝光   %.2f → %.2f EV，第 %d 帧起过渡到第 %d 帧" % (ev0, ev1, i0, i1))
-    log("下一步： python tlflow.py render --work \"%s\"" % work)
+    log("下一步： %s" % _cli_hint('render --work "%s"' % work, "窗口里接着渲染这一批"))
     return work
 
 
+def _cli_hint(rest, in_app="回到窗口继续"):
+    """给出与平台相符的下一步提示；打包成 App 时没有命令可抄，说人话。"""
+    if getattr(sys, "frozen", False):
+        return in_app
+    base = "python3 -m tlflow" if IS_MAC else "python tlflow.py"
+    return "%s %s" % (base, rest)
+
+
 def default_work(src):
-    """工作区位置：默认不进 C 盘，按素材目录唯一命名。
+    """工作区位置：按素材目录唯一命名。
 
     规则（可用环境变量 TLFLOW_WORK_ROOT 覆盖）：
-      · 素材在 C 盘 → 放 D:\\_tlflow_work（C 盘只留系统）
-      · 素材在 D/E 等 → 放该盘的 _tlflow_work（同盘可硬链接，零拷贝）
-      · 其它磁盘都不存在时，才退回素材所在盘
+      · macOS → ~/Movies/tlflow_work（RAW 用 symlink 接入，不占额外空间）
+      · Windows：素材在 C 盘 → 放 D:\\_tlflow_work（C 盘只留系统）；
+        素材在 D/E 等 → 放该盘的 _tlflow_work（同盘可硬链接，零拷贝）
     """
     import hashlib
     root = os.environ.get("TLFLOW_WORK_ROOT", "").strip()
-    src_drive = (os.path.splitdrive(os.path.abspath(src))[0] or "C:").upper()
     if not root:
-        if src_drive == "C:":
-            for d in ("D:", "E:", "F:"):
-                if os.path.isdir(d + os.sep):
-                    root = d + os.sep + "_tlflow_work"
-                    break
-        if not root:
-            root = src_drive + os.sep + "_tlflow_work"
+        if IS_MAC:
+            root = os.path.expanduser("~/Movies/tlflow_work")
+        else:
+            src_drive = (os.path.splitdrive(os.path.abspath(src))[0] or "C:").upper()
+            if src_drive == "C:":
+                for d in ("D:", "E:", "F:"):
+                    if os.path.isdir(d + os.sep):
+                        root = d + os.sep + "_tlflow_work"
+                        break
+            if not root:
+                root = src_drive + os.sep + "_tlflow_work"
     name = os.path.basename(os.path.abspath(src)).strip("\\/") or "root"
     name = "".join(ch for ch in name if ch not in '\\/:*?"<>|')[:24]
     h = hashlib.sha1(os.path.abspath(src).lower().encode("utf-8")).hexdigest()[:6]
@@ -325,7 +561,7 @@ if (new File(LOGP).exists) new File(LOGP).remove();
 w("START " + FILES.length);
 for (var i = 0; i < FILES.length; i++) {
     var src = new File(FILES[i]);
-    var dst = new File(OUTDIR + src.name.replace(/\\.RAF$/i, ".jpg"));
+    var dst = new File(OUTDIR + src.name.replace(/[.][^.]+$/, ".jpg"));
     if (dst.exists && dst.length > 20000) { w("SKIP " + i + " " + dst.name); continue; }
     var t0 = new Date().getTime();
     try {
@@ -357,9 +593,11 @@ def cmd_render(args):
         raise SystemExit("没找到 job.json，先跑 prepare：%s" % work)
     meta = json.load(open(meta_p, encoding="utf-8"))
     raw, out = os.path.join(work, "raw"), os.path.join(work, "out")
-    files = sorted(f for f in glob.glob(os.path.join(raw, "*.RAF")))
+    files = raw_files(raw)
     if args.limit:
         files = files[:args.limit]
+    if not files:
+        raise SystemExit("工作区里没有 RAW 文件（先跑 prepare）：%s" % raw)
 
     # 调色/曝光参数变了就让旧结果失效，避免"续跑"把新调色当成已完成
     sig = meta.get("sig", "")
@@ -395,10 +633,7 @@ def cmd_render(args):
     log("预计约 %s（按每帧 10 秒估，实际会随时修正）" % _dur(len(files) * 10))
 
     t0 = time.time()
-    ps = ("$ErrorActionPreference='Stop'; "
-          "$ps = New-Object -ComObject Photoshop.Application; "
-          "$ps.DoJavaScriptFile('%s')" % jsx.replace("\\", "/"))
-    proc = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps],
+    proc = subprocess.Popen(run_jsx_argv(jsx),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     logf = os.path.join(tmp, "tlflow_render.log")
     total = len(files)
@@ -406,14 +641,11 @@ def cmd_render(args):
     while proc.poll() is None:
         time.sleep(5)
         done = newcnt = 0
-        try:
-            for line in open(logf, encoding="utf-8", errors="ignore"):
-                if line.startswith(("OK ", "SKIP ", "ERR ")):
-                    done += 1
-                    if line.startswith("OK "):
-                        newcnt += 1
-        except Exception:
-            pass
+        for line in log_lines(logf):
+            if line.startswith(("OK ", "SKIP ", "ERR ")):
+                done += 1
+                if line.startswith("OK "):
+                    newcnt += 1
         if done == last_done or done == 0:
             continue
         last_done = done
@@ -426,7 +658,7 @@ def cmd_render(args):
     ok = skip = err = 0
     finished = False
     if os.path.exists(logf):
-        for line in open(logf, encoding="utf-8", errors="ignore"):
+        for line in log_lines(logf):
             if line.startswith("OK "):
                 ok += 1
             elif line.startswith("SKIP "):
@@ -447,7 +679,7 @@ def cmd_render(args):
         raise SystemExit(2)
     if err:
         log("有失败帧，检查后重跑 render 会自动续跑")
-    log("下一步： python tlflow.py assemble --work \"%s\"" % work)
+    log("下一步： %s" % _cli_hint('assemble --work "%s"' % work, "窗口里接着合成成片"))
 
 
 # ---------------------------------------------------------------- assemble
@@ -459,7 +691,7 @@ def cmd_assemble(args):
     meta = json.load(open(meta_p, encoding="utf-8")) if os.path.isfile(meta_p) else {}
     out = os.path.join(work, "out")
     allowed = {os.path.splitext(os.path.basename(f))[0].lower()
-               for f in glob.glob(os.path.join(work, "raw", "*.RAF"))}
+               for f in raw_files(os.path.join(work, "raw"))}
     seen = {}
     for pat in ("*.jpg", "*.JPG"):
         for f in glob.glob(os.path.join(out, pat)):
@@ -608,7 +840,7 @@ def cmd_assemble(args):
                                                 jb.max() * 100, ja.max() * 100, outfile, size))
     log("报告 %s" % report)
 
-    # 调色后的 JPG 也放到素材目录，方便随时翻看（同盘硬链接，不额外占空间）
+    # 调色后的 JPG 也放到素材目录，方便随时翻看（默认符号链接，不额外占空间）
     if getattr(args, "keep_jpegs", True):
         try:
             src_dir = meta.get("src") or ""
@@ -621,15 +853,17 @@ def cmd_assemble(args):
                         continue
                     a = os.path.join(out, name)
                     b = os.path.join(dst_dir, name)
-                    if os.path.exists(b):
+                    if os.path.lexists(b):
                         os.remove(b)
                     try:
-                        os.link(a, b)
-                        n_link += 1
+                        if link_file(a, b) == "copy":
+                            n_copy += 1
+                        else:
+                            n_link += 1
                     except Exception:
                         shutil.copy2(a, b)
                         n_copy += 1
-                log("调色帧 %d 张 → %s（硬链接 %d，复制 %d）" % (
+                log("调色帧 %d 张 → %s（链接 %d，复制 %d）" % (
                     n_link + n_copy, dst_dir, n_link, n_copy))
         except Exception as e:
             log("导出调色帧失败：%s" % e)
@@ -675,7 +909,8 @@ def cmd_tune(args):
     log("")
     log("调色参数已写入 %s" % gj)
     log("下一步：用新参数重跑全流程")
-    log("  python tlflow.py all --src \"<素材目录>\" --look \"<xmp>\" --grade \"%s\"" % gj)
+    log("  %s" % _cli_hint('all --src "<素材目录>" --look "<xmp>" --grade "%s"' % gj,
+                            "用新参数重跑一遍全流程"))
 
 
 # ---------------------------------------------------------------- wizard
@@ -684,11 +919,11 @@ def cmd_wizard(args):
     log("=" * 56)
     log(" 延时自动流程 · 向导")
     log("=" * 56)
-    src = input("1) RAF 素材目录（例 E:\\raf）: ").strip().strip('"')
+    src = input("1) RAW 素材目录（例 /Volumes/CF/raf 或 E:\\raf）: ").strip().strip('"')
     fs = frames_in(src)
     log("   找到 %d 帧" % len(fs))
     look = input("2) 你在 Camera Raw 调好的那一帧的 .xmp 路径\n"
-                 "   （就在那张 RAF 旁边，同名）: ").strip().strip('"')
+                 "   （就在那张 RAW 旁边，同名）: ").strip().strip('"')
     aspect = (input("3) 画幅  [4:3 全幅 / 16:9 裁切]  默认 4:3: ").strip() or "4:3")
     width = (input("4) 输出宽度 [默认 3840]: ").strip() or "3840")
     ev = (input("5) 曝光过渡 起:止（例 0.05:-0.10，直接回车=不变）: ").strip() or "0.05:0.05")
@@ -719,6 +954,7 @@ def _cmd_start(args):
 
 
 def main():
+    ensure_tool_path()
     ap = argparse.ArgumentParser(description="延时摄影自动流程")
     sub = ap.add_subparsers(dest="cmd")
 

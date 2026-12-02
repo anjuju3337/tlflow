@@ -7,6 +7,7 @@ profiles.py — 相机配置文件（滤镜）清单。
 默认推荐 Adobe 风景，不知道选什么就用它。
 """
 import os
+import sys
 import subprocess
 
 DEFAULT_PROFILE = "Adobe Landscape"
@@ -75,12 +76,25 @@ BRANDS = {
 
 
 def _exiftool():
-    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-    for c in (os.path.join(pf, "LRTimelapse 7", "exiftool.exe"),
-              os.path.join(pf, "LRTimelapse 6", "exiftool.exe")):
+    """找 exiftool：macOS 先看 brew 的位置，Windows 看 LRTimelapse，最后退回 PATH。
+
+    双击启动的 App 拿到的 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，
+    shutil.which 找不到 /opt/homebrew/bin，所以常见安装位置要显式列出来。
+    """
+    import shutil
+    cands = [
+        "/opt/homebrew/bin/exiftool",                        # brew（Apple Silicon）
+        "/usr/local/bin/exiftool",                           # brew（Intel）/ 手工安装
+        "/opt/local/bin/exiftool",                           # MacPorts
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "exiftool"),
+    ]
+    if sys.platform.startswith("win"):
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        cands += [os.path.join(pf, "LRTimelapse 7", "exiftool.exe"),
+                  os.path.join(pf, "LRTimelapse 6", "exiftool.exe")]
+    for c in cands:
         if os.path.isfile(c):
             return c
-    import shutil
     return shutil.which("exiftool")
 
 
@@ -101,13 +115,15 @@ def detect_camera(raw_path):
 
 
 def brand_of(make, model=""):
-    up = (make or "").upper()
+    up = (make or "").strip().upper()
+    mu = (model or "").strip().upper()
+    if not up and not mu:
+        return ""            # 注意："" in "FUJIFILM" 恒为 True，空值必须先挡掉
     for k in BRANDS:
-        if k.upper() in up or up in k.upper():
+        if up and (k.upper() in up or up in k.upper()):
             return k
-    mu = (model or "").upper()
     for k in BRANDS:
-        if k.upper()[:4] in mu:
+        if mu and k.upper()[:4] in mu:
             return k
     return ""
 

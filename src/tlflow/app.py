@@ -10,17 +10,32 @@ import os
 import sys
 import json
 import queue
+import shutil
 import threading
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 
+IS_MAC = sys.platform == "darwin"
+
 APP_TITLE = "延时出片"
 FPS_CHOICES = ["12", "15", "20", "24", "25", "30"]
+LOG_FONT = ("Menlo", 9) if IS_MAC else ("Consolas", 9)
+
+
+def open_in_file_manager(path):
+    """在访达 / 资源管理器里打开目录。"""
+    if IS_MAC:
+        import subprocess
+        subprocess.Popen(["open", path])
+    else:
+        os.startfile(path)
 
 
 def cfg_path():
-    base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or "."
+    base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
     d = os.path.join(base, "tlflow")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "gui.json")
@@ -103,12 +118,13 @@ class App:
         self.pb = ttk.Progressbar(root, mode="determinate", maximum=100)
         self.pb.pack(fill="x", padx=14, pady=(2, 6))
 
-        self.log = scrolledtext.ScrolledText(root, height=20, font=("Consolas", 9))
+        self.log = scrolledtext.ScrolledText(root, height=20, font=LOG_FONT)
         self.log.pack(fill="both", expand=True, padx=14, pady=(0, 10))
 
         root.after(120, self.pump)
         self.folder.trace_add("write", lambda *a: self.refresh_dur())
         self.refresh_dur()
+        self.show_env()
 
     # ------------------------------------------------------------ 界面动作
     def refresh_dur(self):
@@ -144,7 +160,45 @@ class App:
     def open_out(self):
         d = os.path.join(self.folder.get(), "延时出片")
         if os.path.isdir(d):
-            os.startfile(d)
+            try:
+                open_in_file_manager(d)
+            except Exception as e:
+                messagebox.showwarning(APP_TITLE, "打不开目录：%s" % e)
+
+    def show_env(self):
+        """启动时先把环境摆出来，少踩坑（找不到 PS / ffmpeg 当场看得见）。
+
+        这里只读看硬盘上的 App 和 PATH，不启动 Photoshop。
+        """
+        try:
+            from tlflow import cli
+            bundles = cli.photoshop_bundles() if cli.IS_MAC else []
+            if cli.IS_MAC:
+                if bundles:
+                    name, path = bundles[0]
+                    ver = cli.photoshop_version_on_disk(path)
+                    self.logline("Photoshop  %s %s" % (name, ("（%s）" % ver) if ver else ""))
+                else:
+                    self.logline("Photoshop  ✗ 没找到（需要装了 Camera Raw 的 PS）")
+            else:
+                self.logline("Photoshop  COM 驱动（Windows）")
+            ff = None
+            try:
+                ff = cli.find_ffmpeg()
+            except Exception:
+                pass
+            self.logline("ffmpeg     %s" % (ff or "✗ 没找到"))
+            try:
+                from tlflow import profiles as P
+                et = P._exiftool()
+            except Exception:
+                et = None
+            self.logline("exiftool   %s" % (et or "✗ 没找到（相机型号/胶片模拟读不到；brew install exiftool）"))
+            self.logline("工作区     %s" % os.path.expanduser("~/Movies/tlflow_work")
+                        if cli.IS_MAC else "工作区     素材盘 _tlflow_work")
+            self.logline("")
+        except Exception as e:
+            self.logline("环境自检失败：%s" % e)
 
     def logline(self, s):
         self.log.insert("end", s + "\n")
@@ -244,6 +298,11 @@ class App:
 
 
 def main():
+    try:
+        from tlflow.cli import ensure_tool_path
+        ensure_tool_path()
+    except Exception:
+        pass
     root = tk.Tk()
     try:
         root.tk.call("tk", "scaling", 1.15)
